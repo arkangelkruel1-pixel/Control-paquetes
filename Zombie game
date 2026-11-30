@@ -1,0 +1,1008 @@
+// ============================================================
+//  ZombieGame.cs  —  Proyecto completo en un solo archivo
+//  Unity 2022.3+ / Unity 6 · URP · Android · C#
+//  Arrastra este script a un GameObject vacío y pulsa Play.
+// ============================================================
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UI;
+using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.UI;
+using TMPro;
+
+namespace ZombieGame
+{
+    // ==========================================================
+    //  ENUMS Y CONFIG
+    // ==========================================================
+    public enum Difficulty { Facil, Normal, Dificil }
+
+    [Serializable]
+    public class DifficultyConfig
+    {
+        public Difficulty difficulty;
+        public int zombieCount;
+        public float zombieSpeed = 0.4f;
+        public float zombieDamage = 10f;
+        public float attackCooldown = 2.5f;
+        public float missChance = 0.4f;
+        public float attackRange = 1.5f;
+        public float telegraphTime = 0.8f;
+    }
+
+    // ==========================================================
+    //  BOOTSTRAP PRINCIPAL
+    // ==========================================================
+    public class ZombieGame : MonoBehaviour
+    {
+        [Header("Vida")]
+        public int maxHealth = 200;
+
+        [Header("Jugador")]
+        public float walkSpeed = 2.5f;
+
+        [Header("Clips opcionales (si vacío usa sonidos generados)")]
+        public AudioClip[] animalSounds;
+        public AudioClip[] zombieGrowls;
+        public AudioClip[] zombieAttacks;
+        public AudioClip shotClip;
+
+        private void Awake()
+        {
+            if (FindObjectOfType<EventSystem>() == null)
+                new GameObject("EventSystem", typeof(EventSystem), typeof(InputSystemUIInputModule));
+
+            // 1) GameManager
+            var gm = gameObject.AddComponent<GameManager>();
+            gm.maxHealth = maxHealth;
+            gm.difficulties = new[]
+            {
+                new DifficultyConfig { difficulty = Difficulty.Facil,  zombieCount = 5,  zombieSpeed = 0.4f },
+                new DifficultyConfig { difficulty = Difficulty.Normal, zombieCount = 7,  zombieSpeed = 0.5f },
+                new DifficultyConfig { difficulty = Difficulty.Dificil,zombieCount = 14, zombieSpeed = 0.6f }
+            };
+
+            // 2) Voz (mock: tecla F en editor / mando en móvil)
+            var voiceGo = new GameObject("Voice");
+            voiceGo.AddComponent<MockKeywordSpotter>();
+            voiceGo.AddComponent<VoiceRecognitionManager>();
+
+            // 3) Atmósfera
+            var atm = gameObject.AddComponent<WorldAtmosphere>();
+            atm.animalSounds = animalSounds;
+            atm.fogEnd = 20f;
+
+            // 4) Suelo, árboles, luz
+            BuildWorld();
+
+            // 5) Jugador
+            var player = BuildPlayer(walkSpeed);
+
+            // 6) Modo inmersivo
+            var imm = gameObject.AddComponent<ImmersiveMode>();
+            imm.leftEye = player.leftEye;
+            imm.rightEye = player.rightEye;
+            imm.head = player.head;
+            imm.player = player.controller;
+
+            // 7) Spawner
+            var sp = gameObject.AddComponent<ZombieSpawner>();
+            sp.player = player.transform;
+            sp.growls = zombieGrowls;
+            sp.attacks = zombieAttacks;
+
+            // 8) UI
+            gameObject.AddComponent<UIManager>();
+
+            // 9) Clips procedurales si faltan
+            if (shotClip == null) shotClip = AudioGen.Shot();
+        }
+    }
+
+    // ==========================================================
+    //  GENERADOR DE AUDIO PROCEDURAL
+    // ==========================================================
+    public static class AudioGen
+    {
+        public static AudioClip Shot()
+        {
+            int sr = 44100, n = sr / 10;
+            var d = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                float t = i / (float)sr;
+                d[i] = UnityEngine.Random.Range(-1f, 1f) * Mathf.Exp(-t * 35f) * 0.9f;
+            }
+            var c = AudioClip.Create("Shot", n, 1, sr, false);
+            c.SetData(d, 0);
+            return c;
+        }
+
+        public static AudioClip Growl()
+        {
+            int sr = 22050, n = sr;
+            var d = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                float t = i / (float)sr;
+                float env = Mathf.Sin(Mathf.PI * t);
+                float mod = Mathf.Sin(2 * Mathf.PI * 25f * t);
+                float f = 75f + 20f * mod;
+                d[i] = Mathf.Sin(2 * Mathf.PI * f * t) * env * 0.3f;
+            }
+            var c = AudioClip.Create("Growl", n, 1, sr, false);
+            c.SetData(d, 0);
+            return c;
+        }
+
+        public static AudioClip Wind()
+        {
+            int sr = 22050, n = sr * 4;
+            var d = new float[n];
+            float lp = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                lp = lp * 0.97f + UnityEngine.Random.Range(-1f, 1f) * 0.03f;
+                d[i] = lp * 0.35f;
+            }
+            var c = AudioClip.Create("Wind", n, 1, sr, false);
+            c.SetData(d, 0);
+            return c;
+        }
+    }
+
+    // ==========================================================
+    //  GAME MANAGER
+    // ==========================================================
+    public class GameManager : MonoBehaviour
+    {
+        public static GameManager Instance { get; private set; }
+
+        public int maxHealth = 200;
+        public DifficultyConfig[] difficulties;
+
+        public event Action<int, int> OnHealthChanged;
+        public event Action OnGameOver;
+        public event Action OnGameRestart;
+        public event Action<DifficultyConfig> OnDifficultyChanged;
+
+        public int CurrentHealth { get; private set; }
+        public bool IsGameOver { get; private set; }
+        public DifficultyConfig CurrentConfig { get; private set; }
+
+        private void Awake()
+        {
+            if (Instance != null && Instance != this) { Destroy(gameObject); return; }
+            Instance = this;
+            if (difficulties == null || difficulties.Length == 0)
+                difficulties = new[]
+                {
+                    new DifficultyConfig { difficulty = Difficulty.Facil,  zombieCount = 5 },
+                    new DifficultyConfig { difficulty = Difficulty.Normal, zombieCount = 7 },
+                    new DifficultyConfig { difficulty = Difficulty.Dificil,zombieCount = 14 }
+                };
+        }
+
+        private void Start() => StartGame(Difficulty.Normal);
+
+        public void StartGame(Difficulty diff)
+        {
+            CurrentConfig = Array.Find(difficulties, d => d.difficulty == diff) ?? difficulties[0];
+            CurrentHealth = maxHealth;
+            IsGameOver = false;
+            OnHealthChanged?.Invoke(CurrentHealth, maxHealth);
+            OnDifficultyChanged?.Invoke(CurrentConfig);
+            OnGameRestart?.Invoke();
+        }
+
+        public void TakeDamage(int amount)
+        {
+            if (IsGameOver) return;
+            CurrentHealth = Mathf.Max(0, CurrentHealth - amount);
+            OnHealthChanged?.Invoke(CurrentHealth, maxHealth);
+            if (CurrentHealth <= 0) { IsGameOver = true; OnGameOver?.Invoke(); }
+        }
+
+        public void Restart() => StartGame(CurrentConfig.difficulty);
+    }
+
+    // ==========================================================
+    //  JUGADOR
+    // ==========================================================
+    public class PlayerController : MonoBehaviour
+    {
+        public float walkSpeed = 2.5f;
+        public float gravity = -9.81f;
+        public Transform head;
+        public float touchSensitivity = 0.15f;
+        public float gamepadSensitivity = 120f;
+        public float minPitch = -80f, maxPitch = 80f;
+        public float touchLookAreaStart = 0.35f;
+
+        public bool ImmersiveMode { get; set; }
+
+        private CharacterController controller;
+        private Vector3 velocity;
+        private float pitch;
+        private bool isTouchLooking;
+
+        private void Awake() => controller = GetComponent<CharacterController>();
+
+        private void Update()
+        {
+            HandleMovement();
+            if (!ImmersiveMode) HandleLook();
+        }
+
+        private void HandleMovement()
+        {
+            Vector2 input = Vector2.zero;
+            if (VirtualJoystick.Instance != null && VirtualJoystick.Instance.Value.magnitude > 0.1f)
+                input = VirtualJoystick.Instance.Value;
+
+            var pad = Gamepad.current;
+            if (pad != null)
+            {
+                Vector2 stick = pad.leftStick.ReadValue();
+                if (stick.magnitude > 0.1f) input = stick;
+            }
+
+            Vector3 fwd = transform.forward, rgt = transform.right;
+            if (ImmersiveMode && head != null)
+            {
+                fwd = Vector3.ProjectOnPlane(head.forward, Vector3.up).normalized;
+                rgt = Vector3.ProjectOnPlane(head.right, Vector3.up).normalized;
+            }
+
+            Vector3 move = rgt * input.x + fwd * input.y;
+            controller.Move(move * walkSpeed * Time.deltaTime);
+
+            if (controller.isGrounded && velocity.y < 0) velocity.y = -2f;
+            velocity.y += gravity * Time.deltaTime;
+            controller.Move(velocity * Time.deltaTime);
+        }
+
+        private void HandleLook()
+        {
+            var pad = Gamepad.current;
+            if (pad != null)
+            {
+                Vector2 s = pad.rightStick.ReadValue();
+                if (s.magnitude > 0.1f)
+                {
+                    transform.Rotate(Vector3.up, s.x * gamepadSensitivity * Time.deltaTime);
+                    pitch = Mathf.Clamp(pitch - s.y * gamepadSensitivity * Time.deltaTime, minPitch, maxPitch);
+                    head.localEulerAngles = new Vector3(pitch, 0, 0);
+                }
+            }
+
+            var touch = Touchscreen.current?.primaryTouch;
+            if (touch == null) return;
+
+            if (touch.press.isPressed)
+            {
+                Vector2 pos = touch.position.ReadValue();
+                if (!isTouchLooking && pos.x > Screen.width * touchLookAreaStart) isTouchLooking = true;
+                if (isTouchLooking)
+                {
+                    Vector2 d = touch.delta.ReadValue();
+                    transform.Rotate(Vector3.up, d.x * touchSensitivity);
+                    pitch = Mathf.Clamp(pitch - d.y * touchSensitivity, minPitch, maxPitch);
+                    head.localEulerAngles = new Vector3(pitch, 0, 0);
+                }
+            }
+            else isTouchLooking = false;
+        }
+    }
+
+    // ==========================================================
+    //  JOYSTICK TÁCTIL
+    // ==========================================================
+    public class VirtualJoystick : MonoBehaviour, IPointerDownHandler, IDragHandler, IPointerUpHandler
+    {
+        public static VirtualJoystick Instance { get; private set; }
+        public RectTransform background, handle;
+        public float radius = 60f;
+        public Vector2 Value { get; private set; }
+
+        private void Awake() => Instance = this;
+
+        public void OnPointerDown(PointerEventData e) => OnDrag(e);
+        public void OnPointerUp(PointerEventData e)
+        {
+            if (handle) handle.anchoredPosition = Vector2.zero;
+            Value = Vector2.zero;
+        }
+        public void OnDrag(PointerEventData e)
+        {
+            if (!background || !handle) return;
+            RectTransformUtility.ScreenPointToLocalPointInRectangle(background, e.position, e.pressEventCamera, out Vector2 p);
+            Vector2 c = Vector2.ClampMagnitude(p, radius);
+            handle.anchoredPosition = c;
+            Value = c / radius;
+        }
+    }
+
+    // ==========================================================
+    //  PISTOLA
+    // ==========================================================
+    public class Gun : MonoBehaviour
+    {
+        public Transform fireOrigin;
+        public float range = 100f;
+        public float cooldown = 0.3f;
+        public AudioSource audioSource;
+        public AudioClip shotClip;
+
+        private float nextFire;
+        private Light muzzleLight;
+
+        private void Start()
+        {
+            if (shotClip == null) shotClip = AudioGen.Shot();
+            if (audioSource == null) audioSource = gameObject.AddComponent<AudioSource>();
+            if (VoiceRecognitionManager.Instance != null)
+                VoiceRecognitionManager.Instance.OnKeywordDetected += TryFire;
+        }
+
+        private void OnDestroy()
+        {
+            if (VoiceRecognitionManager.Instance != null)
+                VoiceRecognitionManager.Instance.OnKeywordDetected -= TryFire;
+        }
+
+        private void Update()
+        {
+            var pad = Gamepad.current;
+            if (pad != null && pad.rightTrigger.ReadValue() > 0.5f) TryFire();
+        }
+
+        public void TryFire()
+        {
+            if (Time.time < nextFire) return;
+            if (GameManager.Instance != null && GameManager.Instance.IsGameOver) return;
+            nextFire = Time.time + cooldown;
+
+            if (audioSource && shotClip) audioSource.PlayOneShot(shotClip, 1f);
+            if (muzzleLight) StartCoroutine(Flash());
+
+            if (Physics.Raycast(fireOrigin.position, fireOrigin.forward, out RaycastHit hit, range))
+            {
+                var z = hit.collider.GetComponentInParent<Zombie>();
+                if (z != null) z.Die();
+            }
+        }
+
+        private IEnumerator Flash()
+        {
+            muzzleLight.enabled = true;
+            yield return new WaitForSeconds(0.05f);
+            muzzleLight.enabled = false;
+        }
+    }
+
+    // ==========================================================
+    //  ZOMBIE
+    // ==========================================================
+    public class Zombie : MonoBehaviour
+    {
+        public Transform target;
+        public float speed = 0.4f;
+        public float rotationSpeed = 3f;
+        public float damage = 10f;
+        public float attackRange = 1.5f;
+        public float attackCooldown = 2.5f;
+        public float missChance = 0.4f;
+        public float telegraphTime = 0.8f;
+        public AudioClip growlClip, attackClip;
+
+        private CharacterController controller;
+        private AudioSource audioSource;
+        private float nextAttack;
+        private bool attacking, dead;
+
+        private void Awake()
+        {
+            controller = GetComponent<CharacterController>();
+            audioSource = GetComponent<AudioSource>();
+            if (audioSource == null) audioSource = gameObject.AddComponent<AudioSource>();
+            audioSource.spatialBlend = 1f;
+            audioSource.minDistance = 2f;
+            audioSource.maxDistance = 25f;
+        }
+
+        private void Start()
+        {
+            if (target == null && Camera.main != null) target = Camera.main.transform;
+            if (GameManager.Instance != null)
+            {
+                var c = GameManager.Instance.CurrentConfig;
+                speed = c.zombieSpeed; damage = c.zombieDamage;
+                attackCooldown = c.attackCooldown; missChance = c.missChance;
+                attackRange = c.attackRange; telegraphTime = c.telegraphTime;
+            }
+            if (growlClip == null) growlClip = AudioGen.Growl();
+            if (audioSource && growlClip) audioSource.PlayOneShot(growlClip, 0.6f);
+        }
+
+        private void Update()
+        {
+            if (dead || target == null) return;
+
+            float dist = Vector3.Distance(transform.position, target.position);
+            if (dist <= attackRange)
+            {
+                if (!attacking && Time.time >= nextAttack) StartCoroutine(Attack());
+            }
+            else
+            {
+                Vector3 dir = target.position - transform.position; dir.y = 0;
+                if (dir.sqrMagnitude > 0.01f)
+                    transform.rotation = Quaternion.Slerp(transform.rotation,
+                        Quaternion.LookRotation(dir.normalized), rotationSpeed * Time.deltaTime);
+                Vector3 move = transform.forward * speed; move.y = -9.81f;
+                controller.Move(move * Time.deltaTime);
+            }
+        }
+
+        private IEnumerator Attack()
+        {
+            attacking = true;
+            nextAttack = Time.time + attackCooldown;
+            if (audioSource && growlClip) audioSource.PlayOneShot(growlClip, 0.8f);
+            yield return new WaitForSeconds(telegraphTime);
+
+            if (Random.value > missChance)
+            {
+                GameManager.Instance?.TakeDamage(Mathf.RoundToInt(damage));
+                if (audioSource && attackClip) audioSource.PlayOneShot(attackClip);
+            }
+            attacking = false;
+        }
+
+        public void Die()
+        {
+            if (dead) return;
+            dead = true;
+            Destroy(gameObject, 0.5f);
+        }
+    }
+
+    // ==========================================================
+    //  SPAWNER
+    // ==========================================================
+    public class ZombieSpawner : MonoBehaviour
+    {
+        public Transform player;
+        public AudioClip[] growls, attacks;
+        public float spawnRadius = 15f, minDist = 8f;
+
+        private readonly List<GameObject> spawned = new();
+
+        private void OnEnable()
+        {
+            if (GameManager.Instance != null) GameManager.Instance.OnGameRestart += SpawnAll;
+        }
+        private void OnDisable()
+        {
+            if (GameManager.Instance != null) GameManager.Instance.OnGameRestart -= SpawnAll;
+        }
+
+        private void SpawnAll()
+        {
+            foreach (var z in spawned) if (z) Destroy(z);
+            spawned.Clear();
+            if (GameManager.Instance == null || player == null) return;
+
+            int n = GameManager.Instance.CurrentConfig.zombieCount;
+            for (int i = 0; i < n; i++)
+            {
+                Vector2 r = UnityEngine.Random.insideUnitCircle.normalized *
+                            UnityEngine.Random.Range(minDist, spawnRadius);
+                Vector3 pos = player.position + new Vector3(r.x, 0f, r.y);
+                spawned.Add(CreateZombie(pos));
+            }
+        }
+
+        private GameObject CreateZombie(Vector3 pos)
+        {
+            var z = new GameObject("Zombie");
+            z.transform.position = pos;
+
+            var cc = z.AddComponent<CharacterController>();
+            cc.radius = 0.4f; cc.height = 1.8f; cc.center = new Vector3(0, 0.9f, 0);
+
+            z.AddComponent<AudioSource>();
+
+            var cap = GameObject.CreatePrimitive(PrimitiveType.Capsule);
+            cap.transform.SetParent(z.transform, false);
+            cap.transform.localPosition = new Vector3(0, 0.9f, 0);
+            var col = cap.GetComponent<Collider>(); if (col) Destroy(col);
+            var mr = cap.GetComponent<MeshRenderer>();
+            if (mr) mr.material.color = new Color(0.25f, 0.35f, 0.2f);
+
+            var zc = z.AddComponent<Zombie>();
+            if (growls != null && growls.Length > 0) zc.growlClip = growls[UnityEngine.Random.Range(0, growls.Length)];
+            if (attacks != null && attacks.Length > 0) zc.attackClip = attacks[UnityEngine.Random.Range(0, attacks.Length)];
+
+            return z;
+        }
+    }
+
+    // ==========================================================
+    //  MODO INMERSIVO (VR simulado)
+    // ==========================================================
+    public class ImmersiveMode : MonoBehaviour
+    {
+        public Camera leftEye, rightEye;
+        public Transform head;
+        public PlayerController player;
+        public float ipd = 0.06f;
+
+        public bool IsActive { get; private set; }
+
+        private void Start()
+        {
+            Input.gyro.enabled = true;
+            SetActive(false);
+        }
+
+        public void SetActive(bool active)
+        {
+            IsActive = active;
+            if (leftEye)
+            {
+                leftEye.rect = active ? new Rect(0, 0, 0.5f, 1) : new Rect(0, 0, 1, 1);
+                leftEye.transform.localPosition = active ? new Vector3(-ipd / 2f, 0, 0) : Vector3.zero;
+            }
+            if (rightEye)
+            {
+                rightEye.gameObject.SetActive(active);
+                rightEye.rect = new Rect(0.5f, 0, 0.5f, 1);
+                rightEye.transform.localPosition = new Vector3(ipd / 2f, 0, 0);
+            }
+            if (player) player.ImmersiveMode = active;
+        }
+
+        private void Update()
+        {
+            if (!IsActive || head == null) return;
+            Quaternion q = Input.gyro.attitude;
+            q = new Quaternion(q.x, q.y, -q.z, -q.w);
+            head.localRotation = Quaternion.Euler(90f, 0f, 0f) * q;
+        }
+    }
+
+    // ==========================================================
+    //  VOZ
+    // ==========================================================
+    public abstract class KeywordSpotter : MonoBehaviour
+    {
+        public abstract event Action OnKeywordDetected;
+        public abstract void SetListening(bool listening);
+    }
+
+    public class MockKeywordSpotter : KeywordSpotter
+    {
+        public override event Action OnKeywordDetected;
+        private bool listening = true;
+        public override void SetListening(bool l) => listening = l;
+
+        private void Update()
+        {
+            if (!listening) return;
+            var kb = Keyboard.current;
+            if (kb != null && kb.fKey.wasPressedThisFrame) OnKeywordDetected?.Invoke();
+        }
+    }
+
+    public class VoiceRecognitionManager : MonoBehaviour
+    {
+        public static VoiceRecognitionManager Instance { get; private set; }
+
+        private KeywordSpotter spotter;
+        public event Action OnKeywordDetected;
+        public bool IsListening { get; private set; } = true;
+
+        private void Awake()
+        {
+            if (Instance != null && Instance != this) { Destroy(gameObject); return; }
+            Instance = this;
+        }
+
+        private void Start()
+        {
+            spotter = GetComponent<KeywordSpotter>();
+            if (spotter == null) spotter = gameObject.AddComponent<MockKeywordSpotter>();
+            spotter.OnKeywordDetected += Handle;
+            spotter.SetListening(IsListening);
+        }
+
+        private void OnDestroy()
+        {
+            if (spotter != null) spotter.OnKeywordDetected -= Handle;
+        }
+
+        public void SetListening(bool l)
+        {
+            IsListening = l;
+            spotter?.SetListening(l);
+        }
+
+        private void Handle()
+        {
+            if (!IsListening) return;
+            OnKeywordDetected?.Invoke();
+        }
+    }
+
+    // ==========================================================
+    //  ATMÓSFERA
+    // ==========================================================
+    public class WorldAtmosphere : MonoBehaviour
+    {
+        public float fogStart = 2f, fogEnd = 20f;
+        public Color fogColor = new Color(0.02f, 0.03f, 0.02f);
+        public AudioClip[] animalSounds;
+
+        private AudioSource audioSource;
+        private float nextSound;
+
+        private void Start()
+        {
+            RenderSettings.fog = true;
+            RenderSettings.fogMode = FogMode.Linear;
+            RenderSettings.fogStartDistance = fogStart;
+            RenderSettings.fogEndDistance = fogEnd;
+            RenderSettings.fogColor = fogColor;
+            RenderSettings.ambientLight = new Color(0.06f, 0.07f, 0.08f);
+
+            audioSource = gameObject.AddComponent<AudioSource>();
+            audioSource.spatialBlend = 0f;
+            audioSource.loop = true;
+            audioSource.volume = 0.4f;
+            audioSource.clip = AudioGen.Wind();
+            audioSource.Play();
+
+            nextSound = Time.time + UnityEngine.Random.Range(6f, 15f);
+        }
+
+        private void Update()
+        {
+            if (animalSounds == null || animalSounds.Length == 0) return;
+            if (Time.time >= nextSound)
+            {
+                var s = animalSounds[UnityEngine.Random.Range(0, animalSounds.Length)];
+                if (s) audioSource.PlayOneShot(s, 0.7f);
+                nextSound = Time.time + UnityEngine.Random.Range(6f, 15f);
+            }
+        }
+    }
+
+    // ==========================================================
+    //  UI
+    // ==========================================================
+    public class UIManager : MonoBehaviour
+    {
+        private Canvas canvas;
+        private Image healthFill;
+        private TextMeshProUGUI healthText, diffText;
+        private GameObject gameOverPanel, settingsPanel;
+        private ImmersiveMode immersive;
+        private VoiceRecognitionManager voice;
+
+        private void Start()
+        {
+            voice = VoiceRecognitionManager.Instance;
+            immersive = FindObjectOfType<ImmersiveMode>();
+            BuildUI();
+            if (GameManager.Instance != null)
+            {
+                GameManager.Instance.OnHealthChanged += UpdateHealth;
+                GameManager.Instance.OnGameOver += () => gameOverPanel.SetActive(true);
+                GameManager.Instance.OnGameRestart += () => gameOverPanel.SetActive(false);
+                GameManager.Instance.OnDifficultyChanged += UpdateDiff;
+                UpdateHealth(GameManager.Instance.CurrentHealth, GameManager.Instance.maxHealth);
+                UpdateDiff(GameManager.Instance.CurrentConfig);
+            }
+        }
+
+        private void BuildUI()
+        {
+            canvas = new GameObject("Canvas", typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster))
+                .GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var sc = canvas.GetComponent<CanvasScaler>();
+            sc.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            sc.referenceResolution = new Vector2(1920, 1080);
+
+            // Barra vida
+            var hb = Img(canvas.transform, "HealthBg", new Color(0, 0, 0, 0.6f));
+            hb.rectTransform.anchorMin = hb.rectTransform.anchorMax = new Vector2(0, 1);
+            hb.rectTransform.pivot = new Vector2(0, 1);
+            hb.rectTransform.anchoredPosition = new Vector2(20, -20);
+            hb.rectTransform.sizeDelta = new Vector2(400, 40);
+
+            healthFill = Img(hb.transform, "Fill", new Color(0.7f, 0.1f, 0.1f));
+            healthFill.rectTransform.anchorMin = Vector2.zero;
+            healthFill.rectTransform.anchorMax = Vector2.one;
+            healthFill.rectTransform.offsetMin = new Vector2(2, 2);
+            healthFill.rectTransform.offsetMax = new Vector2(-2, -2);
+            healthFill.type = Image.Type.Filled;
+            healthFill.fillMethod = Image.FillMethod.Horizontal;
+
+            healthText = Txt(hb.transform, "200 / 200", 24, TextAlignmentOptions.Center);
+            Stretch(healthText.rectTransform);
+
+            diffText = Txt(canvas.transform, "", 22, TextAlignmentOptions.TopLeft);
+            diffText.rectTransform.anchorMin = diffText.rectTransform.anchorMax = new Vector2(0, 1);
+            diffText.rectTransform.pivot = new Vector2(0, 1);
+            diffText.rectTransform.anchoredPosition = new Vector2(20, -70);
+            diffText.rectTransform.sizeDelta = new Vector2(600, 30);
+
+            // Mira
+            var cross = Img(canvas.transform, "Cross", new Color(1, 1, 1, 0.85f));
+            cross.rectTransform.anchorMin = cross.rectTransform.anchorMax = new Vector2(0.5f, 0.5f);
+            cross.rectTransform.sizeDelta = new Vector2(6, 6);
+
+            // Botones ⚙ y VR
+            Btn(canvas.transform, "⚙", new Vector2(1, 1), new Vector2(-70, -70),
+                () => settingsPanel.SetActive(!settingsPanel.activeSelf));
+            Btn(canvas.transform, "VR", new Vector2(1, 1), new Vector2(-70, -170),
+                () => { if (immersive) immersive.SetActive(!immersive.IsActive); });
+
+            // Joystick
+            var joyGo = new GameObject("Joystick", typeof(RectTransform), typeof(Image), typeof(VirtualJoystick));
+            joyGo.transform.SetParent(canvas.transform, false);
+            joyGo.GetComponent<Image>().color = new Color(1, 1, 1, 0.15f);
+            var jr = joyGo.GetComponent<RectTransform>();
+            jr.anchorMin = jr.anchorMax = Vector2.zero;
+            jr.anchoredPosition = new Vector2(180, 180);
+            jr.sizeDelta = new Vector2(200, 200);
+
+            var handle = Img(joyGo.transform, "Handle", new Color(1, 1, 1, 0.5f));
+            handle.rectTransform.sizeDelta = new Vector2(80, 80);
+
+            var joy = joyGo.GetComponent<VirtualJoystick>();
+            joy.background = jr; joy.handle = handle.rectTransform; joy.radius = 60f;
+
+            BuildSettings();
+            BuildGameOver();
+        }
+
+        private void BuildSettings()
+        {
+            settingsPanel = Panel(canvas.transform, "Ajustes");
+            var title = Txt(settingsPanel.transform, "Ajustes", 44, TextAlignmentOptions.Center);
+            title.rectTransform.anchoredPosition = new Vector2(0, 260);
+            title.rectTransform.sizeDelta = new Vector2(400, 60);
+
+            // Toggle micrófono
+            var togGo = new GameObject("Mic", typeof(RectTransform), typeof(Toggle));
+            togGo.transform.SetParent(settingsPanel.transform, false);
+            var tr = togGo.GetComponent<RectTransform>();
+            tr.anchoredPosition = new Vector2(-140, 150);
+            tr.sizeDelta = new Vector2(40, 40);
+            var bg = Img(togGo.transform, "BG", new Color(0.2f, 0.2f, 0.2f));
+            Stretch(bg.rectTransform);
+            var check = Img(togGo.transform, "Check", Color.green);
+            Stretch(check.rectTransform, 0.15f);
+            var toggle = togGo.GetComponent<Toggle>();
+            toggle.targetGraphic = bg; toggle.graphic = check;
+            toggle.isOn = voice != null && voice.IsListening;
+            toggle.onValueChanged.AddListener(v => voice?.SetListening(v));
+
+            var lbl = Txt(settingsPanel.transform, "Micrófono", 28, TextAlignmentOptions.Left);
+            lbl.rectTransform.anchoredPosition = new Vector2(60, 150);
+            lbl.rectTransform.sizeDelta = new Vector2(300, 40);
+
+            // Dificultad
+            var dTitle = Txt(settingsPanel.transform, "Dificultad:", 26, TextAlignmentOptions.Left);
+            dTitle.rectTransform.anchoredPosition = new Vector2(-30, 70);
+            dTitle.rectTransform.sizeDelta = new Vector2(300, 40);
+
+            Btn(settingsPanel.transform, "Fácil", new Vector2(0.5f, 0.5f), new Vector2(-160, 0),
+                () => GameManager.Instance.StartGame(Difficulty.Facil), new Vector2(140, 60));
+            Btn(settingsPanel.transform, "Normal", new Vector2(0.5f, 0.5f), new Vector2(0, 0),
+                () => GameManager.Instance.StartGame(Difficulty.Normal), new Vector2(140, 60));
+            Btn(settingsPanel.transform, "Difícil", new Vector2(0.5f, 0.5f), new Vector2(160, 0),
+                () => GameManager.Instance.StartGame(Difficulty.Dificil), new Vector2(140, 60));
+
+            Btn(settingsPanel.transform, "Cerrar", new Vector2(0.5f, 0.5f), new Vector2(0, -220),
+                () => settingsPanel.SetActive(false), new Vector2(200, 70));
+        }
+
+        private void BuildGameOver()
+        {
+            gameOverPanel = Panel(canvas.transform, "GameOver");
+            var t = Txt(gameOverPanel.transform, "Has muerto", 56, TextAlignmentOptions.Center);
+            t.rectTransform.anchoredPosition = new Vector2(0, 120);
+            t.rectTransform.sizeDelta = new Vector2(500, 80);
+            Btn(gameOverPanel.transform, "Reiniciar", new Vector2(0.5f, 0.5f), new Vector2(0, -40),
+                () => GameManager.Instance.Restart(), new Vector2(300, 80));
+            gameOverPanel.SetActive(false);
+        }
+
+        // helpers UI
+        private GameObject Panel(Transform p, string n)
+        {
+            var go = new GameObject(n, typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(p, false);
+            go.GetComponent<Image>().color = new Color(0, 0, 0, 0.85f);
+            var r = go.GetComponent<RectTransform>();
+            r.anchorMin = r.anchorMax = new Vector2(0.5f, 0.5f);
+            r.sizeDelta = new Vector2(600, 700);
+            go.SetActive(false);
+            return go;
+        }
+        private Image Img(Transform p, string n, Color c)
+        {
+            var go = new GameObject(n, typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(p, false);
+            var i = go.GetComponent<Image>(); i.color = c; return i;
+        }
+        private TextMeshProUGUI Txt(Transform p, string t, float s, TextAlignmentOptions a)
+        {
+            var go = new GameObject("Txt", typeof(RectTransform), typeof(TextMeshProUGUI));
+            go.transform.SetParent(p, false);
+            var tmp = go.GetComponent<TextMeshProUGUI>();
+            tmp.text = t; tmp.fontSize = s; tmp.alignment = a; tmp.color = Color.white;
+            return tmp;
+        }
+        private Button Btn(Transform p, string label, Vector2 anchor, Vector2 pos, Action onClick, Vector2? size = null)
+        {
+            var go = new GameObject("Btn", typeof(RectTransform), typeof(Image), typeof(Button));
+            go.transform.SetParent(p, false);
+            go.GetComponent<Image>().color = new Color(0.2f, 0.2f, 0.2f, 0.95f);
+            var r = go.GetComponent<RectTransform>();
+            r.anchorMin = r.anchorMax = anchor;
+            r.sizeDelta = size ?? new Vector2(110, 110);
+            r.anchoredPosition = pos;
+            go.GetComponent<Button>().onClick.AddListener(() => onClick());
+            var t = Txt(go.transform, label, 28, TextAlignmentOptions.Center);
+            Stretch(t.rectTransform);
+            return go.GetComponent<Button>();
+        }
+        private void Stretch(RectTransform r, float pad = 0f)
+        {
+            r.anchorMin = Vector2.zero; r.anchorMax = Vector2.one;
+            r.offsetMin = new Vector2(pad, pad); r.offsetMax = new Vector2(-pad, -pad);
+        }
+
+        private void UpdateHealth(int c, int m)
+        {
+            if (healthText) healthText.text = $"{c} / {m}";
+            if (healthFill) healthFill.fillAmount = m > 0 ? (float)c / m : 0f;
+        }
+        private void UpdateDiff(DifficultyConfig c)
+        {
+            if (diffText && c != null)
+                diffText.text = $"Dificultad: {c.difficulty}  |  Zombies: {c.zombieCount}";
+        }
+    }
+
+    // ==========================================================
+    //  HELPERS DE CONSTRUCCIÓN DE MUNDO Y JUGADOR
+    // ==========================================================
+    public static class BuildHelpers
+    {
+        public struct PlayerRig
+        {
+            public Transform transform;
+            public Transform head;
+            public Camera leftEye;
+            public Camera rightEye;
+            public PlayerController controller;
+        }
+    }
+
+    public partial class ZombieGame
+    {
+        private void BuildWorld()
+        {
+            // Suelo
+            var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
+            ground.name = "Ground";
+            ground.transform.localScale = new Vector3(5, 1, 5);
+            ground.GetComponent<MeshRenderer>().material.color = new Color(0.08f, 0.09f, 0.07f);
+
+            // Luz direccional muy tenue (luna)
+            var light = new GameObject("Moon").AddComponent<Light>();
+            light.type = LightType.Directional;
+            light.color = new Color(0.35f, 0.45f, 0.65f);
+            light.intensity = 0.25f;
+            light.transform.rotation = Quaternion.Euler(35f, -30f, 0f);
+
+            // Árboles placeholder
+            var rng = new System.Random(12345);
+            for (int i = 0; i < 80; i++)
+            {
+                float ang = (float)(rng.NextDouble() * Math.PI * 2);
+                float rad = 5f + (float)rng.NextDouble() * 40f;
+                Vector3 pos = new Vector3(Mathf.Cos(ang) * rad, 0f, Mathf.Sin(ang) * rad);
+
+                var trunk = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+                trunk.name = "Tree";
+                trunk.transform.position = pos + Vector3.up * 1.5f;
+                trunk.transform.localScale = new Vector3(0.3f, 1.5f, 0.3f);
+                trunk.GetComponent<MeshRenderer>().material.color = new Color(0.12f, 0.08f, 0.05f);
+
+                var top = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                top.transform.SetParent(trunk.transform, false);
+                top.transform.localPosition = new Vector3(0, 1.2f, 0);
+                top.transform.localScale = new Vector3(2.5f, 2.5f, 2.5f);
+                top.GetComponent<MeshRenderer>().material.color = new Color(0.05f, 0.12f, 0.05f);
+            }
+        }
+
+        private BuildHelpers.PlayerRig BuildPlayer(float walkSpeed)
+        {
+            var p = new GameObject("Player");
+            p.transform.position = new Vector3(0, 1f, 0);
+
+            var cc = p.AddComponent<CharacterController>();
+            cc.radius = 0.4f; cc.height = 1.8f; cc.center = new Vector3(0, 0.9f, 0);
+
+            var pc = p.AddComponent<PlayerController>();
+            pc.walkSpeed = walkSpeed;
+
+            var head = new GameObject("Head").transform;
+            head.SetParent(p.transform, false);
+            head.localPosition = new Vector3(0, 1.6f, 0);
+            pc.head = head;
+
+            // Cámara izquierda (MainCamera)
+            var left = new GameObject("LeftEye", typeof(Camera), typeof(AudioListener));
+            left.transform.SetParent(head, false);
+            left.tag = "MainCamera";
+            var camL = left.GetComponent<Camera>();
+            camL.fieldOfView = 75f;
+            camL.nearClipPlane = 0.05f;
+
+            // Linterna
+            var flash = new GameObject("Flashlight").AddComponent<Light>();
+            flash.transform.SetParent(camL.transform, false);
+            flash.type = LightType.Spot;
+            flash.range = 25f;
+            flash.spotAngle = 50f;
+            flash.intensity = 1.6f;
+            flash.color = new Color(1f, 0.95f, 0.85f);
+
+            // Cámara derecha (VR)
+            var right = new GameObject("RightEye", typeof(Camera));
+            right.transform.SetParent(head, false);
+            var camR = right.GetComponent<Camera>();
+            camR.CopyFrom(camL);
+            right.SetActive(false);
+
+            // Pistolah
+            var gun = p.AddComponent<Gun>();
+            gun.fireOrigin = camL.transform;
+            gun.shotClip = shotClip;
+            var audio = p.AddComponent<AudioSource>();
+            gun.audioSource = audio;
+
+            var muz = new GameObject("Muzzle").AddComponent<Light>();
+            muz.transform.SetParent(camL.transform, false);
+            muz.transform.localPosition = new Vector3(0.2f, -0.2f, 0.5f);
+            muz.type = LightType.Point;
+            muz.range = 8f; muz.intensity = 3f;
+            muz.color = new Color(1f, 0.8f, 0.4f);
+            muz.enabled = false;
+            gun.muzzleLight = muz;
+
+            return new BuildHelpers.PlayerRig
+            {
+                transform = p.transform,
+                head = head,
+                leftEye = camL,
+                rightEye = camR,
+                controller = pc
+            };
+        }
+    }
+}
